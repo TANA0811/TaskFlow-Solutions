@@ -29,6 +29,10 @@ async function buildAll() {
     // - use path traversal to read files (e.g. @google-cloud/secret-manager loads sibling .proto files)
     external: [
       "*.node",
+      // swagger-ui-express serves static files from its own node_modules dir
+      // at runtime — must NOT be bundled so it can resolve paths correctly.
+      "swagger-ui-express",
+      "swagger-ui-dist",
       "sharp",
       "better-sqlite3",
       "sqlite3",
