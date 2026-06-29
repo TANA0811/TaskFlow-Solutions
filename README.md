@@ -1,16 +1,27 @@
 # TaskFlow Solutions — REST API
 
-A collaborative task management REST API built with Node.js, Express, and Socket.IO. Data is stored **in-memory** (resets on server restart).
+A collaborative task management REST API built with **Node.js**, **Express 5**, **Socket.IO**, and **PostgreSQL** (via Drizzle ORM). All data is persisted in Replit's managed PostgreSQL database.
 
 ---
 
-## Running the API
+## Running the API on Replit
 
 ```bash
+# Start the API server
 pnpm --filter @workspace/api-server run dev
 ```
 
-The server listens on the port configured by the workflow (default `5000`), but all requests are proxied through port `80` at the `/api` prefix.
+The workflow starts automatically. Requests are proxied through port `80` at the `/api` prefix.
+
+### Database
+
+Replit provisions a PostgreSQL database automatically — no setup needed. The schema is applied with:
+
+```bash
+pnpm --filter @workspace/db run push
+```
+
+Environment variables (`DATABASE_URL`, `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`) are injected by Replit; you do not need to set them manually.
 
 ---
 
@@ -20,7 +31,7 @@ The server listens on the port configured by the workflow (default `5000`), but 
 pnpm --filter @workspace/api-server run test
 ```
 
-The test suite hits the live server at `http://localhost:80/api` and reports pass/fail for every endpoint.
+The test suite hits the live server at `http://localhost:80/api`, uses a timestamped `RUN_ID` for unique test records, and cleans up created tasks at the end.
 
 ---
 
@@ -30,11 +41,16 @@ The test suite hits the live server at `http://localhost:80/api` and reports pas
 http://localhost:80/api
 ```
 
+**Public preview:**
+```
+https://<repl-domain>/api
+```
+
 ---
 
-## Socket.IO
+## Socket.IO — Real-time events
 
-The server broadcasts real-time events over Socket.IO whenever a task changes. Connect from any Socket.IO client:
+Connect a Socket.IO client to receive live task events:
 
 ```js
 import { io } from "socket.io-client";
@@ -47,31 +63,287 @@ socket.on("taskStatusUpdated", (task) => console.log("Status changed:", task));
 socket.on("taskDeleted",       ({ id, task }) => console.log("Deleted:", id));
 ```
 
-### Events
-
-| Event               | Trigger                              | Payload                     |
-|---------------------|--------------------------------------|-----------------------------|
-| `taskCreated`       | `POST /tasks`                        | Full task object            |
-| `taskUpdated`       | `PUT /tasks/:id`                     | Updated task object         |
-| `taskAssigned`      | `PATCH /tasks/:id/assign`            | Task with new assignment    |
-| `taskStatusUpdated` | `PATCH /tasks/:id/status`            | Task with new status        |
-| `taskDeleted`       | `DELETE /tasks/:id`                  | `{ id, task }` object       |
+| Event               | Trigger                   | Payload                      |
+|---------------------|---------------------------|------------------------------|
+| `taskCreated`       | `POST /tasks`             | Full task object             |
+| `taskUpdated`       | `PUT /tasks/:id`          | Updated task object          |
+| `taskAssigned`      | `PATCH /tasks/:id/assign` | Task with new assignment     |
+| `taskStatusUpdated` | `PATCH /tasks/:id/status` | Task with new status         |
+| `taskDeleted`       | `DELETE /tasks/:id`       | `{ id, task }` object        |
 
 ---
 
-## Task Schema
+## Database Schema
 
-| Field           | Type            | Description                                          |
-|-----------------|-----------------|------------------------------------------------------|
-| `id`            | string          | Auto-generated unique identifier                     |
-| `title`         | string          | Task title (**required**)                            |
-| `description`   | string          | Task description (**required**)                      |
-| `status`        | string (enum)   | One of the allowed statuses (see below)              |
-| `assignedTo`    | string \| null  | User's name — set automatically when assigned by id  |
-| `assignedUserId`| string \| null  | ID of the assigned registered user                   |
-| `createdAt`     | ISO 8601 string | Timestamp set automatically on creation              |
+### `users` table
 
-### Allowed Status Values
+| Column       | Type                     | Notes                        |
+|--------------|--------------------------|------------------------------|
+| `id`         | `SERIAL PRIMARY KEY`     | Auto-incremented integer     |
+| `name`       | `TEXT NOT NULL`          |                              |
+| `email`      | `TEXT NOT NULL UNIQUE`   | Stored lowercase             |
+| `created_at` | `TIMESTAMPTZ NOT NULL`   | Set automatically            |
+
+### `tasks` table
+
+| Column            | Type                     | Notes                                      |
+|-------------------|--------------------------|--------------------------------------------|
+| `id`              | `SERIAL PRIMARY KEY`     | Auto-incremented integer                   |
+| `title`           | `TEXT NOT NULL`          |                                            |
+| `description`     | `TEXT NOT NULL`          |                                            |
+| `priority`        | `task_priority NOT NULL` | Enum: `baja`, `media`, `alta` (default `media`) |
+| `status`          | `task_status NOT NULL`   | Enum: `pendiente`, `en_progreso`, `completada`, `cancelada` (default `pendiente`) |
+| `assigned_user_id`| `INTEGER` → FK `users.id`| Nullable; cleared if user is deleted       |
+| `assigned_to`     | `TEXT`                   | Denormalised user name for fast reads      |
+| `created_at`      | `TIMESTAMPTZ NOT NULL`   | Set automatically                          |
+| `updated_at`      | `TIMESTAMPTZ NOT NULL`   | Updated automatically on every write       |
+
+---
+
+## API Reference
+
+### Health
+
+#### `GET /api/health`
+```json
+{ "status": "ok", "uptime": 42.1, "timestamp": "2024-01-15T10:00:00.000Z" }
+```
+
+#### `GET /api/healthz`
+Legacy alias — `{ "status": "ok" }`.
+
+---
+
+### Users
+
+#### `GET /api/users`
+List all registered users.
+
+```bash
+curl http://localhost:80/api/users
+```
+
+**Response `200`:**
+```json
+{ "data": [...], "total": 2 }
+```
+
+---
+
+#### `POST /api/users`
+Register a new user. Email must be unique (case-insensitive).
+
+**Required:** `name` (string), `email` (valid email)
+
+```bash
+curl -X POST http://localhost:80/api/users \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Alexandra Thais","email":"alexandra@taskflow.com"}'
+```
+
+**Response `201`:**
+```json
+{
+  "data": {
+    "id": 1,
+    "name": "Alexandra Thais",
+    "email": "alexandra@taskflow.com",
+    "createdAt": "2024-01-15T10:00:00.000Z"
+  },
+  "message": "User registered successfully"
+}
+```
+
+**`409`** if email already exists. **`400`** if fields are missing or invalid.
+
+---
+
+### Tasks
+
+#### `GET /api/tasks`
+List tasks. Supports optional filters as query parameters — any combination works.
+
+| Parameter      | Type    | Description                                 |
+|----------------|---------|---------------------------------------------|
+| `status`       | string  | Filter by status enum value                 |
+| `priority`     | string  | Filter by priority enum value               |
+| `assignedUserId` | number | Filter by assigned user id                |
+
+```bash
+# All tasks
+curl http://localhost:80/api/tasks
+
+# Filter by status
+curl "http://localhost:80/api/tasks?status=pendiente"
+curl "http://localhost:80/api/tasks?status=en_progreso"
+
+# Filter by priority
+curl "http://localhost:80/api/tasks?priority=alta"
+curl "http://localhost:80/api/tasks?priority=baja"
+
+# Filter by assigned user
+curl "http://localhost:80/api/tasks?assignedUserId=1"
+
+# Combined filters (AND logic)
+curl "http://localhost:80/api/tasks?status=en_progreso&priority=alta"
+curl "http://localhost:80/api/tasks?assignedUserId=1&status=en_progreso"
+curl "http://localhost:80/api/tasks?status=pendiente&priority=media&assignedUserId=2"
+```
+
+**Response `200`:**
+```json
+{ "data": [...], "total": 3 }
+```
+
+---
+
+#### `GET /api/tasks/:id`
+Get a single task by id.
+
+**Response `200`:**
+```json
+{
+  "data": {
+    "id": 1,
+    "title": "Fix login bug",
+    "description": "Users cannot log in on mobile",
+    "priority": "alta",
+    "status": "en_progreso",
+    "assignedTo": "Alexandra Thais",
+    "assignedUserId": 1,
+    "createdAt": "2024-01-15T10:00:00.000Z",
+    "updatedAt": "2024-01-15T11:00:00.000Z"
+  }
+}
+```
+
+**`404`** if task not found.
+
+---
+
+#### `POST /api/tasks`
+Create a new task. Emits `taskCreated` over Socket.IO.
+
+**Required:** `title` (string), `description` (string)
+**Optional:** `status` (default `pendiente`), `priority` (default `media`), `assignedTo` (free-form string)
+
+```bash
+# Minimal
+curl -X POST http://localhost:80/api/tasks \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Fix login bug","description":"Users cannot log in on mobile"}'
+
+# With priority
+curl -X POST http://localhost:80/api/tasks \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Critical outage","description":"DB down","status":"en_progreso","priority":"alta"}'
+
+# With low priority
+curl -X POST http://localhost:80/api/tasks \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Update docs","description":"Refresh README","priority":"baja"}'
+```
+
+**Response `201`:**
+```json
+{
+  "data": {
+    "id": 4,
+    "title": "Fix login bug",
+    "description": "Users cannot log in on mobile",
+    "priority": "media",
+    "status": "pendiente",
+    "assignedTo": null,
+    "assignedUserId": null,
+    "createdAt": "2024-01-15T10:00:00.000Z",
+    "updatedAt": "2024-01-15T10:00:00.000Z"
+  },
+  "message": "Task created successfully"
+}
+```
+
+---
+
+#### `PUT /api/tasks/:id`
+Full replacement of a task. Emits `taskUpdated`. Clears `assignedUserId` (use `PATCH /assign` to re-assign).
+
+**Required:** `title`, `description`, `status`, `priority`
+
+```bash
+curl -X PUT http://localhost:80/api/tasks/1 \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Fix login bug","description":"Updated description","status":"en_progreso","priority":"alta"}'
+```
+
+---
+
+#### `PATCH /api/tasks/:id/assign`
+Assign a task to a registered user. Emits `taskAssigned`. Send `null` to unassign.
+
+**Required body field:** `userId` (string of the user's id, or `null`)
+
+```bash
+# Assign
+curl -X PATCH http://localhost:80/api/tasks/1/assign \
+  -H "Content-Type: application/json" \
+  -d '{"userId":"1"}'
+
+# Unassign
+curl -X PATCH http://localhost:80/api/tasks/1/assign \
+  -H "Content-Type: application/json" \
+  -d '{"userId":null}'
+```
+
+**Response `200`:**
+```json
+{
+  "data": {
+    "id": 1,
+    "assignedTo": "Alexandra Thais",
+    "assignedUserId": 1,
+    ...
+  },
+  "message": "Task assigned to 'Alexandra Thais' successfully"
+}
+```
+
+**`404`** if task or user not found. **`400`** if `userId` is missing or invalid.
+
+---
+
+#### `PATCH /api/tasks/:id/status`
+Update only the task status. Emits `taskStatusUpdated`.
+
+**Allowed values:** `pendiente`, `en_progreso`, `completada`, `cancelada`
+
+```bash
+curl -X PATCH http://localhost:80/api/tasks/1/status \
+  -H "Content-Type: application/json" \
+  -d '{"status":"completada"}'
+```
+
+---
+
+#### `DELETE /api/tasks/:id`
+Delete a task. Emits `taskDeleted`.
+
+```bash
+curl -X DELETE http://localhost:80/api/tasks/1
+```
+
+---
+
+## Enum Values
+
+### Task Priority
+
+| Value   | Meaning |
+|---------|---------|
+| `baja`  | Low     |
+| `media` | Medium  |
+| `alta`  | High    |
+
+### Task Status
 
 | Value         | Meaning      |
 |---------------|--------------|
@@ -82,291 +354,24 @@ socket.on("taskDeleted",       ({ id, task }) => console.log("Deleted:", id));
 
 ---
 
-## User Schema
-
-| Field       | Type            | Description                          |
-|-------------|-----------------|--------------------------------------|
-| `id`        | string          | Auto-generated unique identifier     |
-| `name`      | string          | Full name (**required**)             |
-| `email`     | string          | Unique email address (**required**)  |
-| `createdAt` | ISO 8601 string | Timestamp set on registration        |
-
----
-
-## Endpoints
-
-### Health
-
-#### `GET /api/health`
-Standard health check.
-
-**Response `200`:**
-```json
-{ "status": "ok", "uptime": 123.4, "timestamp": "2024-01-15T10:00:00.000Z" }
-```
-
-#### `GET /api/healthz`
-Legacy alias — same response shape minus `uptime` and `timestamp`.
-
----
-
-### Users
-
-#### `GET /api/users`
-Returns all registered users.
-
-**Response `200`:**
-```json
-{ "data": [...], "total": 2 }
-```
-
----
-
-#### `POST /api/users`
-Registers a new user. Email must be unique (case-insensitive).
-
-**Required body fields:** `name`, `email`
-
-**Request body:**
-```json
-{ "name": "Alice", "email": "alice@example.com" }
-```
-
-**Response `201`:**
-```json
-{
-  "data": {
-    "id": "1",
-    "name": "Alice",
-    "email": "alice@example.com",
-    "createdAt": "2024-01-15T10:00:00.000Z"
-  },
-  "message": "User registered successfully"
-}
-```
-
-**Response `409`** if email already exists.
-**Response `400`** if fields are missing or invalid.
-
----
-
-### Tasks
-
-#### `GET /api/tasks`
-Returns all tasks. Optionally filter by status.
-
-**Query params:**
-- `?status=pendiente` — filter by status value
-
-**Response `200`:**
-```json
-{ "data": [...], "total": 2 }
-```
-
----
-
-#### `GET /api/tasks/:id`
-Returns a single task by ID.
-
-**Response `200`:**
-```json
-{
-  "data": {
-    "id": "1",
-    "title": "Fix login bug",
-    "description": "Users cannot log in on mobile",
-    "status": "pendiente",
-    "assignedTo": "Alice",
-    "assignedUserId": "1",
-    "createdAt": "2024-01-15T10:00:00.000Z"
-  }
-}
-```
-
-**Response `404`** if task not found.
-
----
-
-#### `POST /api/tasks`
-Creates a new task. Emits `taskCreated` over Socket.IO.
-
-**Required body fields:** `title`, `description`
-**Optional:** `status` (defaults to `pendiente`), `assignedTo` (free-form string)
-
-**Request body:**
-```json
-{
-  "title": "Fix login bug",
-  "description": "Users cannot log in on mobile",
-  "status": "pendiente"
-}
-```
-
-**Response `201`:**
-```json
-{ "data": { ... }, "message": "Task created successfully" }
-```
-
----
-
-#### `PUT /api/tasks/:id`
-Full replacement of a task. Emits `taskUpdated` over Socket.IO.
-**All fields required:** `title`, `description`, `status`.
-
-**Request body:**
-```json
-{
-  "title": "Fix login bug",
-  "description": "Updated description",
-  "status": "en_progreso"
-}
-```
-
-**Response `200`:**
-```json
-{ "data": { ... }, "message": "Task updated successfully" }
-```
-
----
-
-#### `PATCH /api/tasks/:id/assign`
-Assigns a task to a registered user by `userId`. Emits `taskAssigned` over Socket.IO.
-Send `null` to unassign.
-
-**Required body field:** `userId`
-
-**Request body (assign):**
-```json
-{ "userId": "1" }
-```
-
-**Request body (unassign):**
-```json
-{ "userId": null }
-```
-
-**Response `200`:**
-```json
-{
-  "data": {
-    "id": "1",
-    "assignedTo": "Alice",
-    "assignedUserId": "1",
-    ...
-  },
-  "message": "Task assigned to 'Alice' successfully"
-}
-```
-
-**Response `404`** if task or user is not found.
-**Response `400`** if `userId` is missing or invalid type.
-
----
-
-#### `PATCH /api/tasks/:id/status`
-Updates only the task status. Emits `taskStatusUpdated` over Socket.IO.
-
-**Required body field:** `status`
-
-**Request body:**
-```json
-{ "status": "completada" }
-```
-
-**Response `200`:**
-```json
-{ "data": { ... }, "message": "Task status updated successfully" }
-```
-
----
-
-#### `DELETE /api/tasks/:id`
-Deletes a task. Emits `taskDeleted` over Socket.IO.
-
-**Response `200`:**
-```json
-{ "data": { ... }, "message": "Task deleted successfully" }
-```
-
----
-
 ## HTTP Status Codes
 
-| Code | Meaning                                         |
-|------|-------------------------------------------------|
-| 200  | OK — request succeeded                          |
-| 201  | Created — resource created                      |
-| 400  | Bad Request — validation error                  |
-| 404  | Not Found — task or user does not exist         |
-| 409  | Conflict — duplicate email                      |
+| Code | Meaning                              |
+|------|--------------------------------------|
+| 200  | OK                                   |
+| 201  | Created                              |
+| 400  | Bad Request — validation error       |
+| 404  | Not Found — task or user not found   |
+| 409  | Conflict — duplicate email           |
 
 ---
 
 ## Error Response Format
 
-All errors return a consistent JSON shape:
-
 ```json
 {
-  "error": "Human-readable error message",
-  "requiredFields": ["title"],         // present on 400 validation errors
-  "allowedValues": ["pendiente", ...]  // present on invalid enum values
+  "error": "Human-readable message",
+  "requiredFields": ["title"],
+  "allowedValues": ["baja", "media", "alta"]
 }
-```
-
----
-
-## Example cURL Commands
-
-### Users
-
-```bash
-# Register a user
-curl -X POST http://localhost:80/api/users \
-  -H "Content-Type: application/json" \
-  -d '{"name":"Alice","email":"alice@example.com"}'
-
-# List all users
-curl http://localhost:80/api/users
-```
-
-### Tasks
-
-```bash
-# List all tasks
-curl http://localhost:80/api/tasks
-
-# Filter by status
-curl "http://localhost:80/api/tasks?status=pendiente"
-
-# Create a task
-curl -X POST http://localhost:80/api/tasks \
-  -H "Content-Type: application/json" \
-  -d '{"title":"Fix login bug","description":"Users cannot log in on mobile"}'
-
-# Assign task to registered user (use the user id from POST /users)
-curl -X PATCH http://localhost:80/api/tasks/1/assign \
-  -H "Content-Type: application/json" \
-  -d '{"userId":"1"}'
-
-# Unassign
-curl -X PATCH http://localhost:80/api/tasks/1/assign \
-  -H "Content-Type: application/json" \
-  -d '{"userId":null}'
-
-# Update status
-curl -X PATCH http://localhost:80/api/tasks/1/status \
-  -H "Content-Type: application/json" \
-  -d '{"status":"completada"}'
-
-# Full update
-curl -X PUT http://localhost:80/api/tasks/1 \
-  -H "Content-Type: application/json" \
-  -d '{"title":"Fix login bug","description":"Updated","status":"en_progreso"}'
-
-# Delete a task
-curl -X DELETE http://localhost:80/api/tasks/1
-
-# Health check
-curl http://localhost:80/api/health
 ```

@@ -1,10 +1,6 @@
 import { Router, type IRouter, type Request, type Response } from "express";
-import {
-  users,
-  generateUserId,
-  findUserByEmail,
-  type User,
-} from "../data/users";
+import { db, usersTable } from "@workspace/db";
+import { eq } from "drizzle-orm";
 
 const router: IRouter = Router();
 
@@ -17,7 +13,7 @@ function isNonEmptyString(v: unknown): v is string {
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function isValidEmail(v: unknown): v is string {
-  return isNonEmptyString(v) && EMAIL_RE.test(v.trim());
+  return isNonEmptyString(v) && EMAIL_RE.test((v as string).trim());
 }
 
 function badRequest(
@@ -31,12 +27,13 @@ function badRequest(
 // ─── Routes ─────────────────────────────────────────────────────────────────
 
 // GET /users — list all registered users
-router.get("/users", (_req: Request, res: Response) => {
-  res.json({ data: users, total: users.length });
+router.get("/users", async (_req: Request, res: Response) => {
+  const rows = await db.select().from(usersTable).orderBy(usersTable.id);
+  res.json({ data: rows, total: rows.length });
 });
 
 // POST /users — register a new user
-router.post("/users", (req: Request, res: Response) => {
+router.post("/users", async (req: Request, res: Response) => {
   const { name, email } = req.body as Record<string, unknown>;
 
   if (!isNonEmptyString(name)) {
@@ -55,21 +52,25 @@ router.post("/users", (req: Request, res: Response) => {
 
   const normalizedEmail = (email as string).trim().toLowerCase();
 
-  if (findUserByEmail(normalizedEmail)) {
+  // Uniqueness check
+  const existing = await db
+    .select()
+    .from(usersTable)
+    .where(eq(usersTable.email, normalizedEmail))
+    .limit(1);
+
+  if (existing.length > 0) {
     res.status(409).json({
       error: `A user with email '${normalizedEmail}' already exists`,
     });
     return;
   }
 
-  const newUser: User = {
-    id: generateUserId(),
-    name: (name as string).trim(),
-    email: normalizedEmail,
-    createdAt: new Date().toISOString(),
-  };
+  const [newUser] = await db
+    .insert(usersTable)
+    .values({ name: (name as string).trim(), email: normalizedEmail })
+    .returning();
 
-  users.push(newUser);
   res.status(201).json({ data: newUser, message: "User registered successfully" });
 });
 
