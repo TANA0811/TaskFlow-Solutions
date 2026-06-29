@@ -9,7 +9,10 @@ export interface Task {
   title: string;
   description: string;
   status: TaskStatus;
+  /** Free-form name set on creation, or the user's name once assigned via userId */
   assignedTo: string | null;
+  /** Reference to the registered user; null if unassigned or assigned by name only */
+  assignedUserId: string | null;
   createdAt: string;
 }
 

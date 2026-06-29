@@ -6,6 +6,8 @@ import {
   type Task,
   type TaskStatus,
 } from "../data/tasks";
+import { findUserById } from "../data/users";
+import { getIO } from "../lib/io";
 
 const router: IRouter = Router();
 
@@ -23,7 +25,12 @@ function isValidStatus(v: unknown): v is TaskStatus {
   return typeof v === "string" && (VALID_STATUSES as string[]).includes(v);
 }
 
-/** Uniform error response. */
+/** Express 5 types params as string | string[]; normalise to string. */
+function paramId(req: Request, key: string): string {
+  const v = req.params[key];
+  return Array.isArray(v) ? v[0] ?? "" : v ?? "";
+}
+
 function badRequest(
   res: Response,
   message: string,
@@ -57,8 +64,9 @@ router.get("/tasks", (req: Request, res: Response) => {
 
 // GET /tasks/:id — get a single task
 router.get("/tasks/:id", (req: Request, res: Response) => {
-  const task = tasks.find((t) => t.id === req.params.id);
-  if (!task) { notFound(res, req.params.id); return; }
+  const id = paramId(req, "id");
+  const task = tasks.find((t) => t.id === id);
+  if (!task) { notFound(res, id); return; }
   res.json({ data: task });
 });
 
@@ -66,7 +74,6 @@ router.get("/tasks/:id", (req: Request, res: Response) => {
 router.post("/tasks", (req: Request, res: Response) => {
   const { title, description, status, assignedTo } = req.body as Record<string, unknown>;
 
-  // Strict type validation
   if (!isNonEmptyString(title)) {
     badRequest(res, "Missing or invalid field: title must be a non-empty string", {
       requiredFields: ["title"],
@@ -94,17 +101,20 @@ router.post("/tasks", (req: Request, res: Response) => {
     description: description.trim(),
     status: isValidStatus(status) ? status : "pendiente",
     assignedTo: isNonEmptyString(assignedTo) ? assignedTo.trim() : null,
+    assignedUserId: null,
     createdAt: new Date().toISOString(),
   };
 
   tasks.push(newTask);
+  getIO().emit("taskCreated", newTask);
   res.status(201).json({ data: newTask, message: "Task created successfully" });
 });
 
 // PUT /tasks/:id — full replacement of a task
 router.put("/tasks/:id", (req: Request, res: Response) => {
-  const index = tasks.findIndex((t) => t.id === req.params.id);
-  if (index === -1) { notFound(res, req.params.id); return; }
+  const id = paramId(req, "id");
+  const index = tasks.findIndex((t) => t.id === id);
+  if (index === -1) { notFound(res, id); return; }
 
   const { title, description, status, assignedTo } = req.body as Record<string, unknown>;
 
@@ -137,48 +147,68 @@ router.put("/tasks/:id", (req: Request, res: Response) => {
     title: title.trim(),
     description: description.trim(),
     status,
+    // PUT replaces the whole resource; free-form assignedTo resets the userId link
     assignedTo: isNonEmptyString(assignedTo) ? assignedTo.trim() : null,
+    assignedUserId: null,
   };
 
   tasks[index] = updated;
+  getIO().emit("taskUpdated", updated);
   res.json({ data: updated, message: "Task updated successfully" });
 });
 
-// PATCH /tasks/:id/assign — assign or unassign a task
+// PATCH /tasks/:id/assign — assign a task to a registered user
 router.patch("/tasks/:id/assign", (req: Request, res: Response) => {
-  const index = tasks.findIndex((t) => t.id === req.params.id);
-  if (index === -1) { notFound(res, req.params.id); return; }
+  const id = paramId(req, "id");
+  const index = tasks.findIndex((t) => t.id === id);
+  if (index === -1) { notFound(res, id); return; }
 
-  const { assignedTo } = req.body as Record<string, unknown>;
+  const { userId } = req.body as Record<string, unknown>;
 
-  if (assignedTo === undefined) {
-    badRequest(res, "Missing required field: assignedTo (use null to unassign)", {
-      requiredFields: ["assignedTo"],
+  if (userId === undefined) {
+    badRequest(res, "Missing required field: userId (use null to unassign)", {
+      requiredFields: ["userId"],
     });
     return;
   }
-  if (!isNullOrNonEmptyString(assignedTo)) {
-    badRequest(res, "Invalid field: assignedTo must be a non-empty string or null");
+
+  // null → unassign
+  if (userId === null) {
+    tasks[index] = { ...tasks[index], assignedUserId: null, assignedTo: null };
+    getIO().emit("taskAssigned", tasks[index]);
+    res.json({ data: tasks[index], message: "Task unassigned successfully" });
+    return;
+  }
+
+  if (!isNonEmptyString(userId)) {
+    badRequest(res, "Invalid field: userId must be a non-empty string or null");
+    return;
+  }
+
+  const user = findUserById(userId.trim());
+  if (!user) {
+    res.status(404).json({ error: `User with id '${userId}' not found` });
     return;
   }
 
   tasks[index] = {
     ...tasks[index],
-    assignedTo: isNonEmptyString(assignedTo) ? assignedTo.trim() : null,
+    assignedUserId: user.id,
+    assignedTo: user.name,
   };
 
-  const action =
-    tasks[index].assignedTo === null
-      ? "unassigned"
-      : `assigned to '${tasks[index].assignedTo}'`;
-
-  res.json({ data: tasks[index], message: `Task ${action} successfully` });
+  getIO().emit("taskAssigned", tasks[index]);
+  res.json({
+    data: tasks[index],
+    message: `Task assigned to '${user.name}' successfully`,
+  });
 });
 
 // PATCH /tasks/:id/status — update status only
 router.patch("/tasks/:id/status", (req: Request, res: Response) => {
-  const index = tasks.findIndex((t) => t.id === req.params.id);
-  if (index === -1) { notFound(res, req.params.id); return; }
+  const id = paramId(req, "id");
+  const index = tasks.findIndex((t) => t.id === id);
+  if (index === -1) { notFound(res, id); return; }
 
   const { status } = req.body as Record<string, unknown>;
 
@@ -195,15 +225,18 @@ router.patch("/tasks/:id/status", (req: Request, res: Response) => {
   }
 
   tasks[index] = { ...tasks[index], status };
+  getIO().emit("taskStatusUpdated", tasks[index]);
   res.json({ data: tasks[index], message: "Task status updated successfully" });
 });
 
 // DELETE /tasks/:id — delete a task
 router.delete("/tasks/:id", (req: Request, res: Response) => {
-  const index = tasks.findIndex((t) => t.id === req.params.id);
-  if (index === -1) { notFound(res, req.params.id); return; }
+  const id = paramId(req, "id");
+  const index = tasks.findIndex((t) => t.id === id);
+  if (index === -1) { notFound(res, id); return; }
 
   const [deleted] = tasks.splice(index, 1);
+  getIO().emit("taskDeleted", { id: deleted.id, task: deleted });
   res.json({ data: deleted, message: "Task deleted successfully" });
 });
 
